@@ -12,9 +12,11 @@ import {
   View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
+import * as Updates from 'expo-updates';
 import { AnimationsTab } from './src/components/AnimationsTab';
 import { AppsTab } from './src/components/AppsTab';
 import { PermissionChecklist } from './src/components/PermissionChecklist';
+import { UpdateModal, UpdateModalState } from './src/components/UpdateModal';
 import {
   clearRecentEvents,
   getConfig,
@@ -59,6 +61,64 @@ export default function App() {
   const [restrictedAcknowledged, setRestrictedAcknowledged] = useState(false);
   const [showChecklistWhenReady, setShowChecklistWhenReady] = useState(false);
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateModalState>({ phase: 'hidden' });
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+
+  const showToast = useCallback((message: string) => {
+    setFeedbackMessage(message);
+    setTimeout(() => {
+      setFeedbackMessage((curr) => (curr === message ? null : curr));
+    }, 2600);
+  }, []);
+
+  const checkForOtaUpdate = useCallback(
+    async (manual: boolean) => {
+      if (!Updates.isEnabled || __DEV__) {
+        if (manual) {
+          showToast('OTA checks run inside the installed release APK.');
+        }
+        return;
+      }
+      if (manual) setCheckingUpdate(true);
+      try {
+        const result = await Updates.checkForUpdateAsync();
+        if (result.isAvailable) {
+          setUpdateState({
+            phase: 'available',
+            channel: Updates.channel,
+            runtimeVersion: Updates.runtimeVersion,
+          });
+        } else if (manual) {
+          showToast("You're on the latest version!");
+        }
+      } catch {
+        if (manual) {
+          showToast('Could not check for updates right now.');
+        }
+      } finally {
+        if (manual) setCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleApplyOtaUpdate = useCallback(async () => {
+    setUpdateState({ phase: 'downloading' });
+    try {
+      const fetched = await Updates.fetchUpdateAsync();
+      if (fetched.isNew) {
+        await Updates.reloadAsync();
+      } else {
+        setUpdateState({ phase: 'hidden' });
+        showToast("You're already up to date.");
+      }
+    } catch {
+      setUpdateState({
+        phase: 'error',
+        message: 'Could not download the update. Check your internet connection and try again.',
+      });
+    }
+  }, [showToast]);
 
   const refreshAll = useCallback(async () => {
     try {
@@ -77,20 +137,15 @@ export default function App() {
 
   useEffect(() => {
     refreshAll();
+    // Check for an OTA update once when the user freshly opens the app
+    checkForOtaUpdate(false);
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         refreshAll();
       }
     });
     return () => sub.remove();
-  }, [refreshAll]);
-
-  const showToast = useCallback((message: string) => {
-    setFeedbackMessage(message);
-    setTimeout(() => {
-      setFeedbackMessage((curr) => (curr === message ? null : curr));
-    }, 2600);
-  }, []);
+  }, [refreshAll, checkForOtaUpdate]);
 
   const handleUpdateConfig = useCallback(async (updates: Partial<EmojiPulseConfig>) => {
     setConfig((prev) => ({ ...prev, ...updates }));
@@ -330,6 +385,24 @@ export default function App() {
                 </View>
               )}
             </View>
+            {/* App Version & OTA Updates */}
+            <View style={styles.updateCard}>
+              <View style={styles.updateInfo}>
+                <Text style={styles.updateTitle}>EmojiPulse v1.2.0</Text>
+                <Text style={styles.updateSub}>
+                  Over-the-air updates {Updates.channel ? `(${Updates.channel})` : '(auto on launch)'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => checkForOtaUpdate(true)}
+                disabled={checkingUpdate}
+                style={({ pressed }) => [styles.updateCheckBtn, pressed && styles.pressed]}
+              >
+                <Text style={styles.updateCheckText}>
+                  {checkingUpdate ? 'Checking…' : 'Check Updates'}
+                </Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
 
@@ -372,6 +445,11 @@ export default function App() {
           })}
         </View>
       </View>
+      <UpdateModal
+        state={updateState}
+        onUpdateNow={handleApplyOtaUpdate}
+        onDismiss={() => setUpdateState({ phase: 'hidden' })}
+      />
     </View>
   );
 }
@@ -649,6 +727,43 @@ const styles = StyleSheet.create({
     color: theme.textDim,
     fontSize: 11.5,
     fontWeight: '600',
+  },
+  updateCard: {
+    backgroundColor: theme.surface,
+    borderRadius: 18,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: theme.border,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  updateInfo: {
+    flex: 1,
+  },
+  updateTitle: {
+    color: theme.text,
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  updateSub: {
+    color: theme.textDim,
+    fontSize: 12,
+    marginTop: 2,
+  },
+  updateCheckBtn: {
+    backgroundColor: theme.surfaceElevated,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: theme.border,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+  },
+  updateCheckText: {
+    color: theme.link,
+    fontSize: 12,
+    fontWeight: '700',
   },
   tabBarWrap: {
     position: 'absolute',
