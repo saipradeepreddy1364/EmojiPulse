@@ -18,8 +18,10 @@ import { AppsTab } from './src/components/AppsTab';
 import { PermissionChecklist } from './src/components/PermissionChecklist';
 import { UpdateModal, UpdateModalState } from './src/components/UpdateModal';
 import {
+  clearDebugLogs,
   clearRecentEvents,
   getConfig,
+  getDebugLogs,
   getPermissionStatus,
   getRecentEvents,
   isNativeEngineAvailable,
@@ -63,6 +65,8 @@ export default function App() {
   const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
   const [updateState, setUpdateState] = useState<UpdateModalState>({ phase: 'hidden' });
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [debugLogs, setDebugLogs] = useState<string[]>([]);
+  const [showDebug, setShowDebug] = useState(false);
 
   const showToast = useCallback((message: string) => {
     setFeedbackMessage(message);
@@ -122,14 +126,16 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [status, cfg, events] = await Promise.all([
+      const [status, cfg, events, logs] = await Promise.all([
         getPermissionStatus(),
         getConfig(),
         getRecentEvents(),
+        getDebugLogs(),
       ]);
       setPermissions(status);
       setConfig(cfg);
       setRecentEvents(events);
+      setDebugLogs(logs);
     } catch {
       // Keep previous state on transient native error
     }
@@ -388,7 +394,7 @@ export default function App() {
             {/* App Version & OTA Updates */}
             <View style={styles.updateCard}>
               <View style={styles.updateInfo}>
-                <Text style={styles.updateTitle}>EmojiPulse v1.3.0</Text>
+                <Text style={styles.updateTitle}>EmojiPulse v1.4.0</Text>
                 <Text style={styles.updateSub}>
                   Over-the-air updates {Updates.channel ? `(${Updates.channel})` : '(auto on launch)'}
                 </Text>
@@ -402,6 +408,51 @@ export default function App() {
                   {checkingUpdate ? 'Checking…' : 'Check Updates'}
                 </Text>
               </Pressable>
+            </View>
+
+            {/* On-device Debug Inspector */}
+            <View style={styles.card}>
+              <Pressable
+                onPress={() => setShowDebug((v) => !v)}
+                style={styles.recentHeader}
+              >
+                <View>
+                  <Text style={styles.cardTitle}>Live Diagnostics</Text>
+                  <Text style={styles.cardSubtitle}>
+                    Service: {permissions.accessibilityConnected ? 'Connected ✓' : 'Not connected'}
+                  </Text>
+                </View>
+                <Text style={styles.readyBarLink}>{showDebug ? 'Hide' : 'View'}</Text>
+              </Pressable>
+              {showDebug ? (
+                <View style={styles.debugWrap}>
+                  {debugLogs.length === 0 ? (
+                    <Text style={styles.emptyText}>
+                      No diagnostic events yet — open a chat and return here.
+                    </Text>
+                  ) : (
+                    debugLogs.map((line, i) => (
+                      <Text key={`${i}-${line}`} style={styles.debugLine}>
+                        {line}
+                      </Text>
+                    ))
+                  )}
+                  <View style={styles.debugActions}>
+                    <Pressable onPress={refreshAll} style={styles.clearPill}>
+                      <Text style={styles.clearPillText}>Refresh</Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={async () => {
+                        await clearDebugLogs();
+                        setDebugLogs([]);
+                      }}
+                      style={styles.clearPill}
+                    >
+                      <Text style={styles.clearPillText}>Clear</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
             </View>
           </View>
         ) : null}
@@ -764,6 +815,21 @@ const styles = StyleSheet.create({
     color: theme.link,
     fontSize: 12,
     fontWeight: '700',
+  },
+  debugWrap: {
+    marginTop: 6,
+    gap: 4,
+  },
+  debugLine: {
+    color: theme.textMuted,
+    fontSize: 11,
+    fontFamily: Platform.OS === 'android' ? 'monospace' : 'Menlo',
+    lineHeight: 15,
+  },
+  debugActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 6,
   },
   tabBarWrap: {
     position: 'absolute',

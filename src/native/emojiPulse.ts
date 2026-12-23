@@ -22,6 +22,8 @@ interface NativeEmojiPulseModule {
   ): Promise<{ played: boolean; style?: AnimationStyle; reason?: string }>;
   getRecentEvents(): Promise<RecentEmojiEvent[]>;
   clearRecentEvents(): Promise<boolean>;
+  getDebugLogs(): Promise<string[]>;
+  clearDebugLogs(): Promise<boolean>;
 }
 
 const nativeModule: NativeEmojiPulseModule | undefined =
@@ -86,4 +88,14 @@ export async function getRecentEvents(): Promise<RecentEmojiEvent[]> {
 export async function clearRecentEvents(): Promise<boolean> {
   if (!nativeModule) return false;
   return nativeModule.clearRecentEvents();
+}
+
+export async function getDebugLogs(): Promise<string[]> {
+  if (!nativeModule) return [];
+  return nativeModule.getDebugLogs();
+}
+
+export async function clearDebugLogs(): Promise<boolean> {
+  if (!nativeModule) return false;
+  return nativeModule.clearDebugLogs();
 }

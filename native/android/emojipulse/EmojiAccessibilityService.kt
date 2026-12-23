@@ -14,14 +14,32 @@ class EmojiAccessibilityService : AccessibilityService() {
             private set
 
         private const val SCREEN_CHECK_CACHE_MS = 350L
-        private const val SCROLL_RESEED_WINDOW_MS = 550L
-        private const val CHAT_ENTRY_WARMUP_MS = 750L
+        private const val SCROLL_RESEED_WINDOW_MS = 500L
+        private const val CHAT_ENTRY_WARMUP_MS = 700L
         private const val CLICK_DEDUP_MS = 450L
-        private const val HEADER_CUTOFF_RATIO = 0.145f
-        private const val COMPOSER_CUTOFF_RATIO = 0.89f
+        private const val HEADER_CUTOFF_RATIO = 0.14f
+        private const val COMPOSER_CUTOFF_RATIO = 0.90f
         private const val MAX_WALK_DEPTH = 14
-        private const val MAX_WALK_NODES = 260
-        private const val MAX_SENDER_LABELS = 100
+        private const val MAX_WALK_NODES = 280
+        private const val MAX_SENDER_LABELS = 120
+        private const val MAX_DEBUG_LOGS = 15
+
+        private val debugLock = Any()
+        private val debugLogs = ArrayDeque<String>(MAX_DEBUG_LOGS)
+
+        fun logDebug(message: String) {
+            val stamp = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis())
+            synchronized(debugLock) {
+                if (debugLogs.size >= MAX_DEBUG_LOGS) {
+                    debugLogs.removeFirst()
+                }
+                debugLogs.addLast("[$stamp] $message")
+            }
+        }
+
+        fun getDebugLogs(): List<String> = synchronized(debugLock) { debugLogs.toList().reversed() }
+
+        fun clearDebugLogs() = synchronized(debugLock) { debugLogs.clear() }
 
         private val HOME_LIST_TAB_LABELS = setOf(
             "chats",
@@ -86,7 +104,7 @@ class EmojiAccessibilityService : AccessibilityService() {
             "msg_reaction"
         )
 
-        // IDs that contain contact names, sender names, headers, quoted authors/texts, or chrome
+        // Contact / sender / author name IDs: record their text into knownSenderLabels and skip ONLY that node
         private val SENDER_NAME_ID_HINTS = listOf(
             "name_in_group",
             "sender_name",
@@ -118,11 +136,13 @@ class EmojiAccessibilityService : AccessibilityService() {
             "group_participant"
         )
 
-        private val HEADER_OR_CHROME_ID_HINTS = SENDER_NAME_ID_HINTS + listOf(
+        // Subtrees that NEVER contain chat message text/reactions
+        private val IGNORED_SUBTREE_ID_HINTS = listOf(
             "action_bar",
             "toolbar",
-            "header",
-            "subtitle",
+            "conversation_header",
+            "chat_header",
+            "group_header",
             "contact_row",
             "conversations_row",
             "chat_list",
@@ -130,37 +150,23 @@ class EmojiAccessibilityService : AccessibilityService() {
             "bottom_nav",
             "bottom_bar",
             "navigation_bar",
-            "footer",
             "voice_note",
             "emoji_picker_btn",
             "send_container",
-            "quoted_text",
-            "quoted_message",
-            "reply_preview",
             "quoted_holder",
+            "quoted_message",
+            "reply_preview"
+        )
+
+        // Individual leaf nodes to skip (without stopping traversal of sibling/child nodes!)
+        private val IGNORED_LEAF_ID_HINTS = listOf(
+            "quoted_text",
+            "subtitle",
             "avatar",
             "contact_photo",
             "profile_photo",
-            "date",
-            "timestamp",
-            "status_icon"
-        )
-
-        // Strict allowlist for WhatsApp chat message & reaction content nodes
-        private val WHATSAPP_CONTENT_ID_HINTS = listOf(
-            "message_text",
-            "conversation_row_text",
-            "caption",
-            "reaction",
-            "reactions",
-            "emoji_badge",
-            "reaction_tray",
-            "reaction_bubble",
-            "reaction_pill",
-            "msg_reaction",
-            "animated_emoji",
-            "single_emoji",
-            "lottie"
+            "status_icon",
+            "timestamp"
         )
 
         // Group/system event strings that frequently embed contact names containing emojis
@@ -187,18 +193,19 @@ class EmojiAccessibilityService : AccessibilityService() {
     private data class Snapshot(
         val allEmojiCounts: Map<String, Int>,
         val reactionEmojiCounts: Map<String, Int>,
+        val nodeCount: Int,
         val bottomSignature: String
     )
 
     private var activePackage: String = ""
     private var activeClassName: String = ""
     private var lastTriggerMs: Long = 0L
-    private var lastScrollMs: Long = 0L
+    private var lastScrollUpMs: Long = 0L
     private var chatEnteredAtMs: Long = 0L
     private var lastScreenCheckMs: Long = 0L
     private var lastScreenCheckPkg: String = ""
     private var lastScreenIsOpenChat: Boolean = false
-    private var needsReseedAfterScroll: Boolean = false
+    private var needsReseedAfterScrollUp: Boolean = false
 
     private var lastClickKey: String = ""
     private var lastClickTimeMs: Long = 0L
@@ -206,7 +213,6 @@ class EmojiAccessibilityService : AccessibilityService() {
     private var baselineSnapshot: Snapshot? = null
     private var baselinePackage: String = ""
 
-    // Remembers contact/sender names encountered in the active chat (cleared when switching chats)
     private val knownSenderLabels = LinkedHashSet<String>()
 
     private fun rememberSenderLabel(value: String) {
@@ -225,6 +231,7 @@ class EmojiAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         isConnected = true
+        logDebug("Service connected")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
@@ -232,6 +239,7 @@ class EmojiAccessibilityService : AccessibilityService() {
         baselineSnapshot = null
         knownSenderLabels.clear()
         EmojiOverlayManager.release()
+        logDebug("Service unbound")
         return super.onUnbind(intent)
     }
 
@@ -264,29 +272,37 @@ class EmojiAccessibilityService : AccessibilityService() {
             if (isRealActivity) {
                 activeClassName = newClass
             }
-            if (switchedWindow) {
+            if (switchedWindow && pkg != packageName && pkg != "com.android.systemui") {
                 lastScreenCheckMs = 0L
                 baselineSnapshot = null
                 baselinePackage = pkg
                 knownSenderLabels.clear()
                 val settings = EmojiPulseConfig.load(this)
-                if (isOpenChatWindow(pkg, activeClassName, settings.insideChatOnly)) {
+                val openChat = isOpenChatWindow(pkg, activeClassName, settings.insideChatOnly)
+                logDebug("Window ${pkg.substringAfterLast('.')} / ${activeClassName.substringAfterLast('.')} openChat=$openChat")
+                if (openChat) {
                     chatEnteredAtMs = System.currentTimeMillis()
-                    baselineSnapshot = captureChatSnapshot(pkg, settings.skipEditable)
+                    baselineSnapshot = captureChatSnapshot(settings.skipEditable)
                 }
             }
             return
         }
 
-        // Ignore scrolling storms and re-seed baseline after scrolling stops
-        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
-            lastScrollMs = System.currentTimeMillis()
-            needsReseedAfterScroll = true
-            return
-        }
-
         // Ignore our own UI and system chrome
         if (pkg == packageName || pkg == "com.android.systemui") return
+
+        // Handle scroll: only suppress/re-seed when user scrolls UP into old chat history.
+        // Auto-scrolling at the bottom when a NEW message arrives must NOT swallow the emoji!
+        if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            val itemCount = event.itemCount
+            val toIndex = event.toIndex
+            val scrollingHistoryUp = itemCount > 0 && toIndex >= 0 && toIndex < itemCount - 2
+            if (scrollingHistoryUp) {
+                lastScrollUpMs = System.currentTimeMillis()
+                needsReseedAfterScrollUp = true
+            }
+            return
+        }
 
         val settings = EmojiPulseConfig.load(this)
         if (!settings.enabled) return
@@ -308,19 +324,20 @@ class EmojiAccessibilityService : AccessibilityService() {
             return
         }
 
-        // 2. While opening a chat or right after scrolling, silently refresh baseline snapshot
+        // 2. While opening a chat or right after scrolling UP into history, silently refresh baseline
         if (now - chatEnteredAtMs < CHAT_ENTRY_WARMUP_MS) {
-            baselineSnapshot = captureChatSnapshot(targetPkg, settings.skipEditable)
+            baselineSnapshot = captureChatSnapshot(settings.skipEditable)
             baselinePackage = targetPkg
             return
         }
-        if (needsReseedAfterScroll) {
-            if (now - lastScrollMs < SCROLL_RESEED_WINDOW_MS) {
+        if (needsReseedAfterScrollUp) {
+            if (now - lastScrollUpMs < SCROLL_RESEED_WINDOW_MS) {
                 return
             }
-            needsReseedAfterScroll = false
-            baselineSnapshot = captureChatSnapshot(targetPkg, settings.skipEditable)
+            needsReseedAfterScrollUp = false
+            baselineSnapshot = captureChatSnapshot(settings.skipEditable)
             baselinePackage = targetPkg
+            logDebug("Reseeded after scroll up")
             return
         }
 
@@ -344,13 +361,14 @@ class EmojiAccessibilityService : AccessibilityService() {
         }
 
         // 3. Diff current visible chat emojis against our baseline snapshot
-        val current = captureChatSnapshot(targetPkg, settings.skipEditable) ?: return
+        val current = captureChatSnapshot(settings.skipEditable) ?: return
         val prev = baselineSnapshot
         val prevPkg = baselinePackage
         baselineSnapshot = current
         baselinePackage = targetPkg
 
         if (prev == null || prevPkg != targetPkg) {
+            logDebug("Seeded ${current.allEmojiCounts.size} emojis (${current.nodeCount} nodes)")
             return
         }
 
@@ -364,7 +382,10 @@ class EmojiAccessibilityService : AccessibilityService() {
         val emojiToPlay = reactionDeltaEmoji ?: generalDeltaEmoji ?: return
 
         val effectiveCooldown = settings.cooldownMs.coerceAtLeast(300L)
-        if (now - lastTriggerMs < effectiveCooldown) return
+        if (now - lastTriggerMs < effectiveCooldown) {
+            logDebug("Cooldown skipped $emojiToPlay")
+            return
+        }
 
         val style = EmojiPulseConfig.resolveStyle(emojiToPlay, settings.customRules)
         val played = EmojiOverlayManager.play(
@@ -376,6 +397,8 @@ class EmojiAccessibilityService : AccessibilityService() {
         )
         if (played) {
             lastTriggerMs = now
+            val tag = if (reactionDeltaEmoji != null) "reaction" else "msg"
+            logDebug("PLAY $emojiToPlay ($tag/$style) nodes=${current.nodeCount}")
             val appLabel = resolveAppLabel(targetPkg)
             EmojiPulseConfig.recordRecentEvent(this, emojiToPlay, targetPkg, appLabel, style)
         }
@@ -432,10 +455,11 @@ class EmojiAccessibilityService : AccessibilityService() {
                 )
                 if (played) {
                     lastTriggerMs = now
+                    logDebug("CLICK $emoji ($style) id=${nodeId.substringAfterLast('/')}")
                     val appLabel = resolveAppLabel(targetPkg)
                     EmojiPulseConfig.recordRecentEvent(this, emoji, targetPkg, appLabel, style)
                 }
-                baselineSnapshot = captureChatSnapshot(targetPkg, settings.skipEditable)
+                baselineSnapshot = captureChatSnapshot(settings.skipEditable)
                 return
             }
         } finally {
@@ -458,7 +482,6 @@ class EmojiAccessibilityService : AccessibilityService() {
         if (trimmed.isEmpty()) return true
         val lower = trimmed.lowercase()
 
-        // Never match an exact contact/sender label already seen in header / name_in_group_tv
         if (lower in knownSenderLabels) return true
 
         // WhatsApp unsaved group push names start with "~ " (e.g. "~ Ram ˙ᵕ˙~ ♪", "~ Vaishu")
@@ -474,20 +497,13 @@ class EmojiAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun isAllowedWhatsAppContentId(id: String): Boolean {
-        if (id.isEmpty()) return false
-        if (WHATSAPP_CONTENT_ID_HINTS.any { id.contains(it) }) return true
-        return id.endsWith(":id/emoji")
-    }
-
-    private fun captureChatSnapshot(targetPkg: String, skipEditable: Boolean): Snapshot? {
+    private fun captureChatSnapshot(skipEditable: Boolean): Snapshot? {
         val root = try {
             rootInActiveWindow
         } catch (_: Exception) {
             null
         } ?: return null
 
-        val isWhatsApp = targetPkg == "com.whatsapp" || targetPkg == "com.whatsapp.w4b"
         val screenH = resources.displayMetrics.heightPixels
         val headerCutoffY = (screenH * HEADER_CUTOFF_RATIO).toInt()
         val composerCutoffY = (screenH * COMPOSER_CUTOFF_RATIO).toInt()
@@ -506,14 +522,15 @@ class EmojiAccessibilityService : AccessibilityService() {
             val nodeText = node.text?.toString()?.trim().orEmpty()
             val nodeCd = node.contentDescription?.toString()?.trim().orEmpty()
 
-            // Remember contact/sender names so we never mistake them for emojis anywhere in this chat
+            // Remember contact/sender names and skip that node completely
             if (SENDER_NAME_ID_HINTS.any { id.contains(it) }) {
                 if (nodeText.isNotEmpty()) rememberSenderLabel(nodeText)
                 if (nodeCd.isNotEmpty()) rememberSenderLabel(nodeCd)
                 return
             }
 
-            if (HEADER_OR_CHROME_ID_HINTS.any { id.contains(it) }) {
+            // Only prune subtrees we are 100% certain never contain chat message bubbles
+            if (IGNORED_SUBTREE_ID_HINTS.any { id.contains(it) }) {
                 return
             }
 
@@ -528,7 +545,6 @@ class EmojiAccessibilityService : AccessibilityService() {
                 // Ignore
             }
 
-            // Capture header-zone contact names into knownSenderLabels, then skip the entire header subtree
             if (hasBounds && screenH > 0) {
                 if (rect.bottom in 1..headerCutoffY) {
                     if (nodeText.isNotEmpty()) rememberSenderLabel(nodeText)
@@ -538,15 +554,11 @@ class EmojiAccessibilityService : AccessibilityService() {
                 if (rect.top >= composerCutoffY) return
             }
 
-            // On WhatsApp, ONLY inspect actual message text, captions, emoji bubbles, and reaction pills.
-            // This strictly eliminates per-message sender names (name_in_group_tv / push_name / etc.)!
-            val shouldReadThisNode = if (isWhatsApp) {
-                isAllowedWhatsAppContentId(id)
-            } else {
-                true
-            }
+            // Skip text reading for leaf-only chrome IDs (still walk children just in case!)
+            val isLeafIgnored = IGNORED_LEAF_ID_HINTS.any { id.contains(it) } ||
+                id.endsWith(":id/date")
 
-            if (shouldReadThisNode) {
+            if (!isLeafIgnored) {
                 val isReactionNode = REACTION_ID_HINTS.any { id.contains(it) }
                 val textsToScan = ArrayList<String>(2)
                 if (nodeText.isNotEmpty() && nodeText.length <= 280) {
@@ -608,7 +620,7 @@ class EmojiAccessibilityService : AccessibilityService() {
             safeRecycle(root)
         }
 
-        return Snapshot(allCounts, reactionCounts, bottomSig)
+        return Snapshot(allCounts, reactionCounts, visited[0], bottomSig)
     }
 
     private fun isOpenChatWindow(pkg: String, className: String, insideChatOnly: Boolean): Boolean {
@@ -732,7 +744,9 @@ class EmojiAccessibilityService : AccessibilityService() {
         val maxLevels = if (checkAncestors) 4 else 1
         while (current != null && levels < maxLevels) {
             val id = current.viewIdResourceName?.lowercase().orEmpty()
-            if (HEADER_OR_CHROME_ID_HINTS.any { id.contains(it) }) {
+            if (SENDER_NAME_ID_HINTS.any { id.contains(it) } ||
+                IGNORED_SUBTREE_ID_HINTS.any { id.contains(it) }
+            ) {
                 if (current !== node) safeRecycle(current)
                 return true
             }

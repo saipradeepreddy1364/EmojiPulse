@@ -290,4 +290,17 @@ class EmojiPulseModule(private val reactContext: ReactApplicationContext) :
         EmojiPulseConfig.clearRecentEvents(reactContext)
         promise.resolve(true)
     }
+
+    @ReactMethod
+    fun getDebugLogs(promise: Promise) {
+        val arr = Arguments.createArray()
+        EmojiAccessibilityService.getDebugLogs().forEach { arr.pushString(it) }
+        promise.resolve(arr)
+    }
+
+    @ReactMethod
+    fun clearDebugLogs(promise: Promise) {
+        EmojiAccessibilityService.clearDebugLogs()
+        promise.resolve(true)
+    }
 }
