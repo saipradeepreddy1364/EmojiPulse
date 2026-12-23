@@ -63,7 +63,7 @@ object EmojiPulseConfig {
 
     private val RISE_EMOJIS = setOf(
         "🔥", "❤️‍🔥", "🚀", "🙏", "💯", "👑", "😎", "🎶", "🎵", "🎈",
-        "🦋", "🕊️", "🕊", "💪", "✨", "😇", "🥰", "😘", "🤗"
+        "🦋", "🕊️", "🕊", "💪", "😇", "🥰", "😘", "🤗"
     )
 
     private fun prefs(context: Context): SharedPreferences =
