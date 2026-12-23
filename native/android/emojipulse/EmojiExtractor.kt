@@ -135,31 +135,23 @@ object EmojiExtractor {
         cp == '#'.code || cp == '*'.code || cp in '0'.code..'9'.code
 
     private fun isEmojiBase(cp: Int): Boolean {
-        return cp in 0x1F600..0x1F64F || // Emoticons
-            cp in 0x1F300..0x1F5FF ||    // Misc Symbols and Pictographs
-            cp in 0x1F680..0x1F6FF ||    // Transport and Map
-            cp in 0x1F900..0x1F9FF ||    // Supplemental Symbols and Pictographs
-            cp in 0x1FA70..0x1FAFF ||    // Symbols and Pictographs Extended-A
-            cp in 0x1FA00..0x1FA6F ||    // Chess / extended symbols
-            cp in 0x2600..0x26FF ||      // Misc symbols (hearts, sun, etc.)
-            cp in 0x2700..0x27BF ||      // Dingbats (sparkles, checkmarks, etc.)
-            cp in 0x231A..0x231B ||      // Watch, Hourglass
-            cp in 0x23E9..0x23FA ||      // Media symbols
-            cp == 0x2B50 ||              // Star
-            cp == 0x2B55 ||              // Heavy large circle
+        return cp in 0x1F000..0x1FAFF || // All emoji blocks (Emoticons, Pictographs, Transport, Flags, Supplemental, Ext-A)
+            cp in 0x2600..0x27BF ||      // Misc symbols & Dingbats (hearts, sparkles, checkmarks, etc.)
+            cp in 0x2300..0x23FF ||      // Misc technical (watch, hourglass, media controls, etc.)
+            cp in 0x2B00..0x2BFF ||      // Arrows, stars, circles, squares
+            cp in 0x2194..0x21AA ||      // Emoji arrows
+            cp in 0x25AA..0x25FE ||      // Geometric emoji blocks
+            cp in 0x2934..0x2935 ||      // Curved arrows
+            cp == 0x203C ||              // Double exclamation
+            cp == 0x2049 ||              // Exclamation question
+            cp == 0x2122 ||              // Trade mark
+            cp == 0x2139 ||              // Information
+            cp == 0x24C2 ||              // Circled M
             cp == 0x3030 ||              // Wavy dash
             cp == 0x303D ||
             cp == 0x3297 ||
             cp == 0x3299 ||
-            cp == 0x2764 ||              // Heavy black heart
-            cp == 0x2763 ||              // Heart exclamation
-            cp == 0x2705 ||              // Check mark
-            cp == 0x2728 ||              // Sparkles
-            cp == 0x274C ||              // Cross mark
-            cp == 0x2757 ||              // Exclamation
-            cp == 0x26A1 ||              // High voltage
-            cp == 0x2615 ||              // Hot beverage
-            cp == 0x26BD ||              // Soccer ball
-            cp == 0x26BE                 // Baseball
+            cp == 0x2764 ||              // Red heart
+            cp == 0x2763                 // Heart exclamation
     }
 }

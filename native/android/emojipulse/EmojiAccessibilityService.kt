@@ -13,14 +13,14 @@ class EmojiAccessibilityService : AccessibilityService() {
         var isConnected: Boolean = false
             private set
 
-        private const val DEDUP_WINDOW_MS = 20_000L
-        private const val MAX_DEDUP_ENTRIES = 160
-        private const val MAX_NODE_VISITS = 22
-        private const val MAX_NODE_DEPTH = 4
         private const val SCREEN_CHECK_CACHE_MS = 350L
-        private const val SCROLL_QUIET_WINDOW_MS = 450L
-        private const val CHAT_ENTRY_WARMUP_MS = 650L
-        private const val HEADER_CUTOFF_RATIO = 0.14f
+        private const val SCROLL_RESEED_WINDOW_MS = 550L
+        private const val CHAT_ENTRY_WARMUP_MS = 750L
+        private const val CLICK_DEDUP_MS = 450L
+        private const val HEADER_CUTOFF_RATIO = 0.145f
+        private const val COMPOSER_CUTOFF_RATIO = 0.89f
+        private const val MAX_WALK_DEPTH = 14
+        private const val MAX_WALK_NODES = 240
 
         private val HOME_LIST_TAB_LABELS = setOf(
             "chats",
@@ -85,24 +85,35 @@ class EmojiAccessibilityService : AccessibilityService() {
             "msg_reaction"
         )
 
-        private val IGNORED_ID_HINTS = listOf(
+        private val HEADER_OR_CHROME_ID_HINTS = listOf(
             "conversation_contact_name",
+            "conversation_contact",
             "action_bar",
             "toolbar",
+            "header",
+            "contact_name",
+            "contact_title",
+            "chat_title",
+            "group_name",
+            "subtitle",
             "contact_row",
             "conversations_row",
             "chat_list",
             "tab_layout",
             "bottom_nav",
             "bottom_bar",
-            "navigation_bar"
+            "navigation_bar",
+            "footer",
+            "voice_note",
+            "emoji_picker_btn",
+            "send_container"
         )
     }
 
-    private data class Candidate(
-        val text: String,
-        val isReactionSignal: Boolean,
-        val dedupKeySuffix: String
+    private data class Snapshot(
+        val allEmojiCounts: Map<String, Int>,
+        val reactionEmojiCounts: Map<String, Int>,
+        val bottomSignature: String
     )
 
     private var activePackage: String = ""
@@ -113,12 +124,16 @@ class EmojiAccessibilityService : AccessibilityService() {
     private var lastScreenCheckMs: Long = 0L
     private var lastScreenCheckPkg: String = ""
     private var lastScreenIsOpenChat: Boolean = false
+    private var needsReseedAfterScroll: Boolean = false
 
-    private val seenMessages = object : LinkedHashMap<String, Long>(96, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?): Boolean {
-            return size > MAX_DEDUP_ENTRIES
-        }
-    }
+    private var lastClickKey: String = ""
+    private var lastClickTimeMs: Long = 0L
+
+    // Visible emoji baseline snapshot for the currently open chat.
+    // Comparing visible counts stops old messages / completed reactions from re-firing,
+    // while still firing EVERY time you send or receive another ❤️ or reaction!
+    private var baselineSnapshot: Snapshot? = null
+    private var baselinePackage: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -127,12 +142,14 @@ class EmojiAccessibilityService : AccessibilityService() {
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         isConnected = false
+        baselineSnapshot = null
         EmojiOverlayManager.release()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         isConnected = false
+        baselineSnapshot = null
         EmojiOverlayManager.release()
         super.onDestroy()
     }
@@ -147,7 +164,7 @@ class EmojiAccessibilityService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         val eventType = event.eventType
 
-        // Track window transitions immediately
+        // Track real activity transitions (ignore PopupWindow/FrameLayout reaction pickers)
         if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val newClass = event.className?.toString().orEmpty()
             val isRealActivity = newClass.isNotEmpty() &&
@@ -160,18 +177,21 @@ class EmojiAccessibilityService : AccessibilityService() {
             }
             if (switchedWindow) {
                 lastScreenCheckMs = 0L
+                baselineSnapshot = null
+                baselinePackage = pkg
                 val settings = EmojiPulseConfig.load(this)
                 if (isOpenChatWindow(pkg, activeClassName, settings.insideChatOnly)) {
                     chatEnteredAtMs = System.currentTimeMillis()
-                    seedVisibleMessagesAsSeen(pkg)
+                    baselineSnapshot = captureChatSnapshot(settings.skipEditable)
                 }
             }
             return
         }
 
-        // Ignore scrolling storms so old chat history doesn't spam animations
+        // Ignore scrolling storms and re-seed baseline after scrolling stops
         if (eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             lastScrollMs = System.currentTimeMillis()
+            needsReseedAfterScroll = true
             return
         }
 
@@ -192,95 +212,126 @@ class EmojiAccessibilityService : AccessibilityService() {
 
         val now = System.currentTimeMillis()
 
-        // Avoid firing right as you open an existing chat full of old emojis (unless you tap a reaction)
-        val isClickEvent = eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
-        if (!isClickEvent) {
-            if (now - chatEnteredAtMs < CHAT_ENTRY_WARMUP_MS) {
-                seedVisibleMessagesAsSeen(targetPkg)
+        // 1. Instant outgoing reaction when user taps an emoji in the reaction picker
+        if (eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            handleClickReaction(event, targetPkg, settings, now)
+            return
+        }
+
+        // 2. While opening a chat or right after scrolling, silently refresh baseline snapshot
+        if (now - chatEnteredAtMs < CHAT_ENTRY_WARMUP_MS) {
+            baselineSnapshot = captureChatSnapshot(settings.skipEditable)
+            baselinePackage = targetPkg
+            return
+        }
+        if (needsReseedAfterScroll) {
+            if (now - lastScrollMs < SCROLL_RESEED_WINDOW_MS) {
                 return
             }
-            if (now - lastScrollMs < SCROLL_QUIET_WINDOW_MS) {
-                return
+            needsReseedAfterScroll = false
+            baselineSnapshot = captureChatSnapshot(settings.skipEditable)
+            baselinePackage = targetPkg
+            return
+        }
+
+        // Ignore direct typing in the composer box
+        if (settings.skipEditable) {
+            val source = try {
+                event.source
+            } catch (_: Exception) {
+                null
+            }
+            if (source != null) {
+                val editable = try {
+                    source.isEditable ||
+                        source.className?.toString()?.contains("EditText", ignoreCase = true) == true
+                } catch (_: Exception) {
+                    false
+                }
+                safeRecycle(source)
+                if (editable) return
             }
         }
 
-        val sourceNode = try {
+        // 3. Diff current visible chat emojis against our baseline snapshot
+        val current = captureChatSnapshot(settings.skipEditable) ?: return
+        val prev = baselineSnapshot
+        val prevPkg = baselinePackage
+        baselineSnapshot = current
+        baselinePackage = targetPkg
+
+        if (prev == null || prevPkg != targetPkg) {
+            return
+        }
+
+        // Check reaction count increases first (highest priority!)
+        val reactionDeltaEmoji = findIncreasedEmoji(prev.reactionEmojiCounts, current.reactionEmojiCounts)
+        val generalDeltaEmoji = if (!settings.reactionsOnly) {
+            findIncreasedEmoji(prev.allEmojiCounts, current.allEmojiCounts)
+        } else {
+            null
+        }
+
+        val emojiToPlay = reactionDeltaEmoji ?: generalDeltaEmoji ?: return
+
+        // Use a tighter floor for back-to-back repeated hearts while honoring user cooldown
+        val effectiveCooldown = settings.cooldownMs.coerceAtLeast(300L)
+        if (now - lastTriggerMs < effectiveCooldown) return
+
+        val style = EmojiPulseConfig.resolveStyle(emojiToPlay, settings.customRules)
+        val played = EmojiOverlayManager.play(
+            context = this,
+            emoji = emojiToPlay,
+            style = style,
+            intensity = settings.intensity,
+            sizeScale = settings.sizeScale
+        )
+        if (played) {
+            lastTriggerMs = now
+            val appLabel = resolveAppLabel(targetPkg)
+            EmojiPulseConfig.recordRecentEvent(this, emojiToPlay, targetPkg, appLabel, style)
+        }
+    }
+
+    private fun handleClickReaction(
+        event: AccessibilityEvent,
+        targetPkg: String,
+        settings: PulseSettings,
+        now: Long
+    ) {
+        val source = try {
             event.source
         } catch (_: Exception) {
             null
         }
-
         try {
-            // Skip header/toolbar nodes (e.g. contact name like "Chinnodu 🤩🤩" or group name)
-            if (sourceNode != null && isHeaderOrIgnoredNode(sourceNode)) {
+            if (source != null && isHeaderOrChromeNode(source, checkAncestors = true)) {
                 return
             }
 
-            // Avoid firing while the user is typing in an EditText when skipEditable is on
-            if (settings.skipEditable && sourceNode != null) {
-                val isEditable = try {
-                    sourceNode.isEditable ||
-                        sourceNode.className?.toString()?.contains("EditText", ignoreCase = true) == true
-                } catch (_: Exception) {
-                    false
-                }
-                if (isEditable) return
-            }
+            val nodeId = source?.viewIdResourceName?.lowercase().orEmpty()
+            val isReactionView = REACTION_ID_HINTS.any { nodeId.contains(it) }
 
-            // Collect candidate messages / reactions from the event
-            val candidates = mutableListOf<Candidate>()
+            val rawTexts = mutableListOf<String>()
+            event.text?.forEach { cs -> cs?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) } }
+            event.contentDescription?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
+            source?.text?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
+            source?.contentDescription?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
 
-            if (isClickEvent) {
-                // Instant trigger when the user taps a reaction emoji (sending a reaction)
-                collectClickReactionCandidates(event, sourceNode, candidates)
-            } else {
-                event.text?.forEach { cs ->
-                    val s = cs?.toString()?.trim()
-                    if (!s.isNullOrEmpty() && s.length <= 280) {
-                        val isReaction = isReactionTextOrNode(s, sourceNode)
-                        candidates.add(Candidate(s, isReaction, s))
-                    }
-                }
-                val cd = event.contentDescription?.toString()?.trim()
-                if (!cd.isNullOrEmpty() && cd.length <= 160) {
-                    val isReaction = isReactionTextOrNode(cd, sourceNode)
-                    candidates.add(Candidate(cd, isReaction, "cd|$cd"))
-                }
-
-                if (candidates.isEmpty() && sourceNode != null) {
-                    val visited = intArrayOf(0)
-                    collectNodeCandidates(sourceNode, candidates, 0, visited, settings.skipEditable)
-                }
-            }
-
-            if (candidates.isEmpty()) return
-            if (now - lastTriggerMs < settings.cooldownMs) return
-
-            // Prioritize reaction signals first!
-            val ordered = candidates.sortedByDescending { it.isReactionSignal }
-
-            for (candidate in ordered) {
-                val reactionEmoji = EmojiExtractor.extractReactionEmoji(candidate.text)
-                val emoji = when {
-                    reactionEmoji != null -> reactionEmoji
-                    settings.reactionsOnly && !candidate.isReactionSignal -> null
-                    else -> EmojiExtractor.extractUnique(candidate.text, maxCount = 1).firstOrNull()
-                } ?: continue
-
-                // Never fire on WhatsApp's "reacted X to Y" chat-list preview accidentally
-                val dedupKey = "$targetPkg|${candidate.dedupKeySuffix}"
-                val previousTime = synchronized(seenMessages) { seenMessages[dedupKey] }
-                if (!isClickEvent && previousTime != null && now - previousTime < DEDUP_WINDOW_MS) {
+            for (raw in rawTexts) {
+                if (!isReactionView && !EmojiExtractor.isPureEmoji(raw) && !raw.contains("reaction", ignoreCase = true)) {
                     continue
                 }
-                // For click reactions, apply a tighter 700ms guard against double-dispatch
-                if (isClickEvent && previousTime != null && now - previousTime < 700L) {
-                    continue
-                }
+                val emoji = EmojiExtractor.extractReactionEmoji(raw)
+                    ?: EmojiExtractor.extractUnique(raw, maxCount = 1).firstOrNull()
+                    ?: continue
 
-                synchronized(seenMessages) {
-                    seenMessages[dedupKey] = now
+                val clickKey = "$targetPkg|$emoji"
+                if (clickKey == lastClickKey && now - lastClickTimeMs < CLICK_DEDUP_MS) {
+                    return
                 }
+                lastClickKey = clickKey
+                lastClickTimeMs = now
 
                 val style = EmojiPulseConfig.resolveStyle(emoji, settings.customRules)
                 val played = EmojiOverlayManager.play(
@@ -295,11 +346,132 @@ class EmojiAccessibilityService : AccessibilityService() {
                     val appLabel = resolveAppLabel(targetPkg)
                     EmojiPulseConfig.recordRecentEvent(this, emoji, targetPkg, appLabel, style)
                 }
-                break
+                // Update baseline so the newly rendered reaction pill doesn't double-fire right after click
+                baselineSnapshot = captureChatSnapshot(settings.skipEditable)
+                return
             }
         } finally {
-            safeRecycle(sourceNode)
+            safeRecycle(source)
         }
+    }
+
+    private fun findIncreasedEmoji(prev: Map<String, Int>, curr: Map<String, Int>): String? {
+        for ((emoji, count) in curr) {
+            val before = prev[emoji] ?: 0
+            if (count > before) {
+                return emoji
+            }
+        }
+        return null
+    }
+
+    private fun captureChatSnapshot(skipEditable: Boolean): Snapshot? {
+        val root = try {
+            rootInActiveWindow
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val screenH = resources.displayMetrics.heightPixels
+        val headerCutoffY = (screenH * HEADER_CUTOFF_RATIO).toInt()
+        val composerCutoffY = (screenH * COMPOSER_CUTOFF_RATIO).toInt()
+
+        val allCounts = LinkedHashMap<String, Int>()
+        val reactionCounts = LinkedHashMap<String, Int>()
+        var bottomY = -1
+        var bottomSig = ""
+        val visited = intArrayOf(0)
+
+        fun walk(node: AccessibilityNodeInfo, depth: Int, insideIgnoredChrome: Boolean) {
+            if (depth > MAX_WALK_DEPTH || visited[0] >= MAX_WALK_NODES) return
+            visited[0]++
+
+            val id = node.viewIdResourceName?.lowercase().orEmpty()
+            val isIgnored = insideIgnoredChrome || HEADER_OR_CHROME_ID_HINTS.any { id.contains(it) }
+            if (isIgnored) return
+
+            if (skipEditable && node.isEditable) return
+
+            val rect = Rect()
+            var hasBounds = false
+            try {
+                node.getBoundsInScreen(rect)
+                hasBounds = true
+            } catch (_: Exception) {
+                // Ignore
+            }
+
+            // Skip header/toolbar region (contact names like "Next trip- ipoendi 😄", "2 online")
+            if (hasBounds && screenH > 0) {
+                if (rect.bottom in 1..headerCutoffY) return
+                // Skip bottom composer / nav area completely
+                if (rect.top >= composerCutoffY) return
+            }
+
+            val isReactionNode = REACTION_ID_HINTS.any { id.contains(it) }
+            val nodeText = node.text?.toString()?.trim().orEmpty()
+            val nodeCd = node.contentDescription?.toString()?.trim().orEmpty()
+
+            val textsToScan = ArrayList<String>(2)
+            if (nodeText.isNotEmpty() && nodeText.length <= 280) {
+                textsToScan.add(nodeText)
+            }
+            if (nodeCd.isNotEmpty() && nodeCd.length <= 160 && nodeCd != nodeText) {
+                textsToScan.add(nodeCd)
+            }
+
+            for (candidate in textsToScan) {
+                val reactionEmoji = EmojiExtractor.extractReactionEmoji(candidate)
+                val looksLikeReaction = isReactionNode ||
+                    candidate.contains("reacted ", ignoreCase = true) ||
+                    candidate.contains("reaction", ignoreCase = true)
+
+                if (looksLikeReaction && reactionEmoji != null) {
+                    // For "1 reaction, ❤️" or "❤️ 2", respect count if appended
+                    val countSuffix = Regex("""(\d{1,3})\s*$""").find(candidate)?.groupValues?.get(1)?.toIntOrNull()
+                    val weight = countSuffix?.coerceIn(1, 99) ?: 1
+                    reactionCounts[reactionEmoji] = (reactionCounts[reactionEmoji] ?: 0) + weight
+                }
+
+                // Avoid double-counting parent reaction text if it also contains a sender contact-name emoji
+                if (candidate.contains("reacted ", ignoreCase = true) && reactionEmoji != null) {
+                    allCounts[reactionEmoji] = (allCounts[reactionEmoji] ?: 0) + 1
+                } else {
+                    val found = EmojiExtractor.extractUnique(candidate, maxCount = 6)
+                    for (em in found) {
+                        allCounts[em] = (allCounts[em] ?: 0) + 1
+                    }
+                }
+
+                if (hasBounds && rect.bottom > bottomY) {
+                    bottomY = rect.bottom
+                    bottomSig = candidate
+                }
+            }
+
+            val childCount = node.childCount
+            for (i in 0 until childCount) {
+                if (visited[0] >= MAX_WALK_NODES) break
+                val child = try {
+                    node.getChild(i)
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                try {
+                    walk(child, depth + 1, false)
+                } finally {
+                    safeRecycle(child)
+                }
+            }
+        }
+
+        try {
+            walk(root, 0, false)
+        } finally {
+            safeRecycle(root)
+        }
+
+        return Snapshot(allCounts, reactionCounts, bottomSig)
     }
 
     private fun isOpenChatWindow(pkg: String, className: String, insideChatOnly: Boolean): Boolean {
@@ -313,7 +485,6 @@ class EmojiAccessibilityService : AccessibilityService() {
         val lowerClass = className.lowercase()
         val isWhatsApp = pkg == "com.whatsapp" || pkg == "com.whatsapp.w4b"
 
-        // Explicit blocklist for home/list/tabs/settings activities
         val looksLikeHomeClass = KNOWN_HOME_ACTIVITY_HINTS.any { lowerClass.contains(it) }
         val looksLikeChatClass = KNOWN_CHAT_ACTIVITY_HINTS.any { lowerClass.contains(it) }
 
@@ -372,7 +543,6 @@ class EmojiAccessibilityService : AccessibilityService() {
                     val rect = Rect()
                     node.getBoundsInScreen(rect)
                     val screenH = resources.displayMetrics.heightPixels
-                    // Chat message composers sit in the lower portion of the screen (not top search bar)
                     if (looksLikeComposer || rect.top > screenH * 0.45f) {
                         hasComposerInput = true
                     }
@@ -401,150 +571,47 @@ class EmojiAccessibilityService : AccessibilityService() {
             safeRecycle(root)
         }
 
-        // Definite chats list / home screen
         if (hasAskMetaAiSearch || foundHomeTabCount >= 2) {
             return false
         }
         return hasComposerInput
     }
 
-    private fun seedVisibleMessagesAsSeen(pkg: String) {
-        val root = try {
-            rootInActiveWindow
-        } catch (_: Exception) {
-            null
-        } ?: return
-
-        val now = System.currentTimeMillis()
-        val visited = intArrayOf(0)
-
-        fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > 6 || visited[0] >= 65) return
-            visited[0]++
-
-            val t = node.text?.toString()?.trim()
-            if (!t.isNullOrEmpty() && t.length <= 280) {
-                synchronized(seenMessages) {
-                    seenMessages["$pkg|$t"] = now
-                }
-            }
-            val cd = node.contentDescription?.toString()?.trim()
-            if (!cd.isNullOrEmpty() && cd.length <= 160) {
-                synchronized(seenMessages) {
-                    seenMessages["$pkg|cd|$cd"] = now
-                }
-            }
-
-            val childCount = node.childCount
-            for (i in 0 until childCount) {
-                if (visited[0] >= 65) break
-                val child = try {
-                    node.getChild(i)
-                } catch (_: Exception) {
-                    null
-                } ?: continue
-                try {
-                    walk(child, depth + 1)
-                } finally {
-                    safeRecycle(child)
-                }
-            }
-        }
-
-        try {
-            walk(root, 0)
-        } finally {
-            safeRecycle(root)
-        }
-    }
-
-    private fun isHeaderOrIgnoredNode(node: AccessibilityNodeInfo): Boolean {
-        val id = node.viewIdResourceName?.lowercase().orEmpty()
-        if (IGNORED_ID_HINTS.any { id.contains(it) }) return true
-
+    private fun isHeaderOrChromeNode(node: AccessibilityNodeInfo, checkAncestors: Boolean): Boolean {
+        val screenH = resources.displayMetrics.heightPixels
+        val headerCutoffY = (screenH * HEADER_CUTOFF_RATIO).toInt()
         val rect = Rect()
         try {
             node.getBoundsInScreen(rect)
-            val screenH = resources.displayMetrics.heightPixels
-            if (screenH > 0 && rect.bottom in 1..(screenH * HEADER_CUTOFF_RATIO).toInt()) {
+            if (screenH > 0 && rect.bottom in 1..headerCutoffY) {
                 return true
             }
         } catch (_: Exception) {
-            // Keep going if bounds unavailable
+            // Keep checking IDs
         }
-        return false
-    }
 
-    private fun isReactionTextOrNode(text: String, node: AccessibilityNodeInfo?): Boolean {
-        val lower = text.lowercase()
-        if (lower.contains("reacted ") || lower.contains("reaction")) return true
-        val id = node?.viewIdResourceName?.lowercase().orEmpty()
-        if (REACTION_ID_HINTS.any { id.contains(it) }) return true
-        return EmojiExtractor.extractReactionEmoji(text) != null && EmojiExtractor.isPureEmoji(text)
-    }
-
-    private fun collectClickReactionCandidates(
-        event: AccessibilityEvent,
-        sourceNode: AccessibilityNodeInfo?,
-        out: MutableList<Candidate>
-    ) {
-        val nodeId = sourceNode?.viewIdResourceName?.lowercase().orEmpty()
-        val isReactionViewId = REACTION_ID_HINTS.any { nodeId.contains(it) }
-
-        val rawTexts = mutableListOf<String>()
-        event.text?.forEach { cs -> cs?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) } }
-        event.contentDescription?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
-        sourceNode?.text?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
-        sourceNode?.contentDescription?.toString()?.trim()?.let { if (it.isNotEmpty()) rawTexts.add(it) }
-
-        for (raw in rawTexts) {
-            if (isReactionViewId || EmojiExtractor.isPureEmoji(raw) || raw.contains("reaction", ignoreCase = true)) {
-                out.add(Candidate(raw, isReactionSignal = true, dedupKeySuffix = "click|$raw"))
+        var current: AccessibilityNodeInfo? = node
+        var levels = 0
+        val maxLevels = if (checkAncestors) 4 else 1
+        while (current != null && levels < maxLevels) {
+            val id = current.viewIdResourceName?.lowercase().orEmpty()
+            if (HEADER_OR_CHROME_ID_HINTS.any { id.contains(it) }) {
+                if (current !== node) safeRecycle(current)
+                return true
             }
-        }
-    }
-
-    private fun collectNodeCandidates(
-        node: AccessibilityNodeInfo,
-        out: MutableList<Candidate>,
-        depth: Int,
-        visited: IntArray,
-        skipEditable: Boolean
-    ) {
-        if (depth > MAX_NODE_DEPTH || visited[0] >= MAX_NODE_VISITS) return
-        visited[0]++
-
-        if (isHeaderOrIgnoredNode(node)) return
-        if (skipEditable && node.isEditable) return
-
-        val nodeText = node.text?.toString()?.trim()
-        if (!nodeText.isNullOrEmpty() && nodeText.length <= 280) {
-            out.add(Candidate(nodeText, isReactionTextOrNode(nodeText, node), nodeText))
-        }
-
-        val nodeCd = node.contentDescription?.toString()?.trim()
-        if (!nodeCd.isNullOrEmpty() && nodeCd.length <= 160 && nodeCd != nodeText) {
-            val looksRelevant = isReactionTextOrNode(nodeCd, node) ||
-                EmojiExtractor.extractReactionEmoji(nodeCd) != null
-            if (looksRelevant) {
-                out.add(Candidate(nodeCd, true, "cd|$nodeCd"))
-            }
-        }
-
-        val childCount = node.childCount
-        for (i in 0 until childCount) {
-            if (visited[0] >= MAX_NODE_VISITS) break
-            val child = try {
-                node.getChild(i)
+            val parent = try {
+                current.parent
             } catch (_: Exception) {
                 null
-            } ?: continue
-            try {
-                collectNodeCandidates(child, out, depth + 1, visited, skipEditable)
-            } finally {
-                safeRecycle(child)
             }
+            if (current !== node) safeRecycle(current)
+            current = parent
+            levels++
         }
+        if (current != null && current !== node) {
+            safeRecycle(current)
+        }
+        return false
     }
 
     private fun resolveAppLabel(pkg: String): String {
