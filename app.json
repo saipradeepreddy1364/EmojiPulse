@@ -30,6 +30,12 @@
     ],
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "5c0abacb-c2d1-4d0f-abab-661fb72af697"
+      }
+    },
+    "owner": "aanya_zain"
   }
 }
