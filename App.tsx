@@ -388,7 +388,7 @@ export default function App() {
             {/* App Version & OTA Updates */}
             <View style={styles.updateCard}>
               <View style={styles.updateInfo}>
-                <Text style={styles.updateTitle}>EmojiPulse v1.2.0</Text>
+                <Text style={styles.updateTitle}>EmojiPulse v1.3.0</Text>
                 <Text style={styles.updateSub}>
                   Over-the-air updates {Updates.channel ? `(${Updates.channel})` : '(auto on launch)'}
                 </Text>
