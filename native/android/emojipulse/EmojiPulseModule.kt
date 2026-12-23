@@ -154,6 +154,8 @@ class EmojiPulseModule(private val reactContext: ReactApplicationContext) :
                 putBoolean("allApps", cfg.allApps)
                 putArray("allowedPackages", appsArr)
                 putBoolean("skipEditable", cfg.skipEditable)
+                putBoolean("insideChatOnly", cfg.insideChatOnly)
+                putBoolean("reactionsOnly", cfg.reactionsOnly)
                 putString("intensity", cfg.intensity)
                 putString("sizeScale", cfg.sizeScale)
                 putDouble("cooldownMs", cfg.cooldownMs.toDouble())
@@ -171,6 +173,8 @@ class EmojiPulseModule(private val reactContext: ReactApplicationContext) :
             val enabled = if (updates.hasKey("enabled")) updates.getBoolean("enabled") else null
             val allApps = if (updates.hasKey("allApps")) updates.getBoolean("allApps") else null
             val skipEditable = if (updates.hasKey("skipEditable")) updates.getBoolean("skipEditable") else null
+            val insideChatOnly = if (updates.hasKey("insideChatOnly")) updates.getBoolean("insideChatOnly") else null
+            val reactionsOnly = if (updates.hasKey("reactionsOnly")) updates.getBoolean("reactionsOnly") else null
             val intensity = if (updates.hasKey("intensity")) updates.getString("intensity") else null
             val sizeScale = if (updates.hasKey("sizeScale")) updates.getString("sizeScale") else null
             val cooldownMs = if (updates.hasKey("cooldownMs")) updates.getDouble("cooldownMs").toLong() else null
@@ -210,6 +214,8 @@ class EmojiPulseModule(private val reactContext: ReactApplicationContext) :
                 allApps = allApps,
                 allowedPackages = allowedPackages,
                 skipEditable = skipEditable,
+                insideChatOnly = insideChatOnly,
+                reactionsOnly = reactionsOnly,
                 intensity = intensity,
                 sizeScale = sizeScale,
                 cooldownMs = cooldownMs,

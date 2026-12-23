@@ -6,6 +6,45 @@ object EmojiExtractor {
     private const val VARIATION_SELECTOR_15 = 0xFE0E
     private const val COMBINING_ENCLOSING_KEYCAP = 0x20E3
 
+    // Matches WhatsApp / Telegram / Instagram reaction lines, e.g.:
+    // `Sravanthi 😍 reacted ❤️ to "Paid ma"` or `You reacted with 😂`
+    private val REACTION_PHRASE_REGEX = Regex(
+        """\breacted(?:\s+with)?\s+(.{1,24})""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun extractReactionEmoji(input: String): String? {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty()) return null
+
+        val match = REACTION_PHRASE_REGEX.find(trimmed)
+        if (match != null) {
+            val afterReacted = match.groupValues[1]
+            return extractUnique(afterReacted, maxCount = 1).firstOrNull()
+        }
+
+        val emojis = extractUnique(trimmed, maxCount = 2)
+        if (emojis.size == 1) {
+            val withoutDigits = trimmed.replace(Regex("""\d+"""), "").replace(Regex("""\s+"""), "")
+            val normalizedEmoji = emojis.first()
+            if (withoutDigits == normalizedEmoji ||
+                trimmed.contains("reaction", ignoreCase = true)
+            ) {
+                return normalizedEmoji
+            }
+        }
+        return null
+    }
+
+    fun isPureEmoji(input: String): Boolean {
+        val trimmed = input.trim()
+        if (trimmed.isEmpty() || trimmed.length > 16) return false
+        val emojis = extractUnique(trimmed, maxCount = 2)
+        if (emojis.size != 1) return false
+        val stripped = trimmed.replace(Regex("""\s+"""), "")
+        return stripped == emojis.first()
+    }
+
     fun extractUnique(input: String, maxCount: Int = 5): List<String> {
         if (input.isEmpty()) return emptyList()
         val results = LinkedHashSet<String>()

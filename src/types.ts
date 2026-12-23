@@ -19,6 +19,8 @@ export interface EmojiPulseConfig {
   allApps: boolean;
   allowedPackages: string[];
   skipEditable: boolean;
+  insideChatOnly: boolean;
+  reactionsOnly: boolean;
   intensity: AnimationIntensity;
   sizeScale: AnimationSize;
   cooldownMs: number;
@@ -82,6 +84,8 @@ export const DEFAULT_CONFIG: EmojiPulseConfig = {
   allApps: false,
   allowedPackages: POPULAR_CHAT_APPS.map((a) => a.packageName),
   skipEditable: true,
+  insideChatOnly: true,
+  reactionsOnly: false,
   intensity: 'normal',
   sizeScale: 'medium',
   cooldownMs: 1200,

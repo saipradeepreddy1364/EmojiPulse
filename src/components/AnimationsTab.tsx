@@ -133,6 +133,36 @@ export function AnimationsTab({
 
         <View style={styles.switchRow}>
           <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>Open chats only</Text>
+            <Text style={styles.switchDesc}>
+              Ignore the Chats list, Updates, Calls, and contact names in the header.
+            </Text>
+          </View>
+          <Switch
+            value={config.insideChatOnly}
+            onValueChange={(v) => onUpdateConfig({ insideChatOnly: v })}
+            trackColor={{ false: theme.surfaceElevated, true: theme.primary }}
+            thumbColor="#FFFFFF"
+          />
+        </View>
+
+        <View style={styles.switchRow}>
+          <View style={styles.switchTextWrap}>
+            <Text style={styles.switchTitle}>Reactions only</Text>
+            <Text style={styles.switchDesc}>
+              Only animate message reactions (ignore regular emojis inside text messages).
+            </Text>
+          </View>
+          <Switch
+            value={config.reactionsOnly}
+            onValueChange={(v) => onUpdateConfig({ reactionsOnly: v })}
+            trackColor={{ false: theme.surfaceElevated, true: theme.primary }}
+            thumbColor="#FFFFFF"
+          />
+        </View>
+
+        <View style={styles.switchRow}>
+          <View style={styles.switchTextWrap}>
             <Text style={styles.switchTitle}>Skip typing box</Text>
             <Text style={styles.switchDesc}>
               Ignore emojis while you are still typing in the message bar.

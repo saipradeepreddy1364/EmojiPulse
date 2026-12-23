@@ -10,6 +10,8 @@ data class PulseSettings(
     val allApps: Boolean,
     val allowedPackages: Set<String>,
     val skipEditable: Boolean,
+    val insideChatOnly: Boolean,
+    val reactionsOnly: Boolean,
     val intensity: String,
     val sizeScale: String,
     val cooldownMs: Long,
@@ -22,6 +24,8 @@ object EmojiPulseConfig {
     private const val KEY_ALL_APPS = "all_apps"
     private const val KEY_ALLOWED_PACKAGES = "allowed_packages"
     private const val KEY_SKIP_EDITABLE = "skip_editable"
+    private const val KEY_INSIDE_CHAT_ONLY = "inside_chat_only"
+    private const val KEY_REACTIONS_ONLY = "reactions_only"
     private const val KEY_INTENSITY = "intensity"
     private const val KEY_SIZE_SCALE = "size_scale"
     private const val KEY_COOLDOWN_MS = "cooldown_ms"
@@ -90,6 +94,8 @@ object EmojiPulseConfig {
             allApps = p.getBoolean(KEY_ALL_APPS, false),
             allowedPackages = HashSet(allowed),
             skipEditable = p.getBoolean(KEY_SKIP_EDITABLE, true),
+            insideChatOnly = p.getBoolean(KEY_INSIDE_CHAT_ONLY, true),
+            reactionsOnly = p.getBoolean(KEY_REACTIONS_ONLY, false),
             intensity = p.getString(KEY_INTENSITY, "normal") ?: "normal",
             sizeScale = p.getString(KEY_SIZE_SCALE, "medium") ?: "medium",
             cooldownMs = p.getLong(KEY_COOLDOWN_MS, 1200L).coerceIn(250L, 10000L),
@@ -103,6 +109,8 @@ object EmojiPulseConfig {
         allApps: Boolean? = null,
         allowedPackages: Set<String>? = null,
         skipEditable: Boolean? = null,
+        insideChatOnly: Boolean? = null,
+        reactionsOnly: Boolean? = null,
         intensity: String? = null,
         sizeScale: String? = null,
         cooldownMs: Long? = null,
@@ -113,6 +121,8 @@ object EmojiPulseConfig {
         allApps?.let { editor.putBoolean(KEY_ALL_APPS, it) }
         allowedPackages?.let { editor.putStringSet(KEY_ALLOWED_PACKAGES, HashSet(it)) }
         skipEditable?.let { editor.putBoolean(KEY_SKIP_EDITABLE, it) }
+        insideChatOnly?.let { editor.putBoolean(KEY_INSIDE_CHAT_ONLY, it) }
+        reactionsOnly?.let { editor.putBoolean(KEY_REACTIONS_ONLY, it) }
         intensity?.let { editor.putString(KEY_INTENSITY, it) }
         sizeScale?.let { editor.putString(KEY_SIZE_SCALE, it) }
         cooldownMs?.let { editor.putLong(KEY_COOLDOWN_MS, it.coerceIn(250L, 10000L)) }
